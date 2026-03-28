@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Kilter Board</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, sans-serif;
+      background: #1a1a2e;
+      color: #eee;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 2rem;
+      text-align: center;
+    }
+    h1 { font-size: 1.8rem; margin-bottom: 0.5rem; color: #00d4aa; }
+    p  { color: #aaa; margin-bottom: 2rem; font-size: 0.95rem; }
+    button {
+      background: #00d4aa;
+      color: #1a1a2e;
+      border: none;
+      border-radius: 12px;
+      padding: 1rem 2rem;
+      font-size: 1.1rem;
+      font-weight: 700;
+      cursor: pointer;
+      margin: 0.5rem;
+      width: 100%;
+      max-width: 320px;
+    }
+    button:disabled { background: #444; color: #888; cursor: not-allowed; }
+    #status {
+      margin-top: 1.5rem;
+      padding: 1rem;
+      background: #16213e;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      width: 100%;
+      max-width: 320px;
+      min-height: 60px;
+      line-height: 1.6;
+    }
+    .dot {
+      display: inline-block;
+      width: 12px; height: 12px;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .green  { background: #00d4aa; }
+    .red    { background: #ff4d6d; }
+    .yellow { background: #ffd60a; }
+  </style>
+</head>
+<body>
+
+  <h1>🧗 Kilter Board</h1>
+  <p>BLE connection tester</p>
+
+  <button id="connectBtn" onclick="connect()">Connect to Board</button>
+  <button id="lightBtn"   onclick="lightTestHold()" disabled>Light Up Test Hold</button>
+  <button id="clearBtn"   onclick="clearBoard()" disabled>Clear Board</button>
+
+  <div id="status"><span class="dot yellow"></span>Not connected</div>
+
+<script>
+  // ── BLE constants (Aurora / Kilter protocol) ──────────────────────────────
+  const SERVICE_UUID   = '4488b571-7806-4df6-bcff-a2897e4953ff';
+  const UART_SERVICE   = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const WRITE_CHAR     = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+
+  // ── Colour bytes (3-bit R, 3-bit G, 2-bit B packed into 1 byte) ──────────
+  const COLOR = {
+    GREEN:  0b11011000,   // start hold  – green
+    CYAN:   0b00011111,   // middle hold – cyan
+    MAGENTA:0b11100011,   // finish hold – magenta
+    YELLOW: 0b11111000,   // foot only   – yellow
+    OFF:    0x00
+  };
+
+  let characteristic = null;
+
+  // ── Status helper ─────────────────────────────────────────────────────────
+  function setStatus(msg, dotClass = 'yellow') {
+    document.getElementById('status').innerHTML =
+      `<span class="dot ${dotClass}"></span>${msg}`;
+  }
+
+  // ── Connect via Web Bluetooth ─────────────────────────────────────────────
+  async function connect() {
+    try {
+      setStatus('Scanning for board…');
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE_UUID] }],
+        optionalServices: [UART_SERVICE]
+      });
+
+      setStatus('Connecting…');
+      const server  = await device.gatt.connect();
+      const service = await server.getPrimaryService(UART_SERVICE);
+      characteristic = await service.getCharacteristic(WRITE_CHAR);
+
+      setStatus(`Connected to: ${device.name || 'Kilter Board'}`, 'green');
+      document.getElementById('connectBtn').disabled = true;
+      document.getElementById('lightBtn').disabled   = false;
+      document.getElementById('clearBtn').disabled   = false;
+
+      device.addEventListener('gattserverdisconnected', () => {
+        setStatus('Disconnected — reload to reconnect', 'red');
+        characteristic = null;
+        document.getElementById('connectBtn').disabled = false;
+        document.getElementById('lightBtn').disabled   = true;
+        document.getElementById('clearBtn').disabled   = true;
+      });
+
+    } catch (err) {
+      setStatus(`Error: ${err.message}`, 'red');
+    }
+  }
+
+  // ── Build & send a packet ─────────────────────────────────────────────────
+  // Each hold packet = [pos_low, pos_high, color] repeated per hold,
+  // wrapped in the Aurora framing: 0x01 + length byte + packets + 0x00
+  function buildMessage(holds) {
+    // holds = array of { position: number, color: byte }
+    const body = [];
+    for (const h of holds) {
+      const lo = h.position & 0xff;
+      const hi = (h.position >> 8) & 0xff;
+      body.push(lo, hi, h.color);
+    }
+    // Aurora framing
+    const msg = [0x01, body.length, ...body, 0x00];
+    return new Uint8Array(msg);
+  }
+
+  async function sendMessage(data) {
+    if (!characteristic) return;
+    // BLE MTU is 20 bytes — send in chunks
+    const CHUNK = 20;
+    for (let i = 0; i < data.length; i += CHUNK) {
+      await characteristic.writeValueWithoutResponse(data.slice(i, i + CHUNK));
+    }
+  }
+
+  // ── Light up a single test hold ───────────────────────────────────────────
+  // Position 100 is near the centre of most Kilter layouts — we just want
+  // to see *something* light up to confirm the protocol is working.
+  // We'll replace this with real position lookups once the DB is wired in.
+  async function lightTestHold() {
+    try {
+      setStatus('Sending hold data…', 'yellow');
+      const msg = buildMessage([{ position: 100, color: COLOR.GREEN }]);
+      await sendMessage(msg);
+      setStatus('Test hold lit! (pos 100, green)', 'green');
+    } catch (err) {
+      setStatus(`Send error: ${err.message}`, 'red');
+    }
+  }
+
+  // ── Clear the board (send empty hold list) ────────────────────────────────
+  async function clearBoard() {
+    try {
+      const msg = buildMessage([]);
+      await sendMessage(msg);
+      setStatus('Board cleared', 'green');
+    } catch (err) {
+      setStatus(`Clear error: ${err.message}`, 'red');
+    }
+  }
+</script>
+
+</body>
+</html>
